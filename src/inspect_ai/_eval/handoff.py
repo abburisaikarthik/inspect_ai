@@ -51,7 +51,8 @@ class LaunchHandoff(NamedTuple):
     """Resolved directory the run's eval logs are written to."""
 
     control_socket: str | None
-    """Path of the bound control-channel AF_UNIX socket.
+    """The bound control endpoint: the AF_UNIX socket path, or on platforms
+    without Unix sockets (native Windows) the loopback URL.
 
     ``None`` means the run definitively has no control surface (the
     server was disabled via ``ctl_server=False``, or its bind failed and

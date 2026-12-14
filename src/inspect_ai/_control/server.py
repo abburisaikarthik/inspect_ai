@@ -40,9 +40,11 @@ with the rest of phases 3-4.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
+import secrets
 import socket
 import time
 from contextlib import asynccontextmanager
@@ -69,7 +71,12 @@ from inspect_ai._control.cancel import (
     cancel_tool_call,
     drain_task,
 )
-from inspect_ai._control.discovery import default_socket_path, discovery_dir
+from inspect_ai._control.discovery import (
+    TCP_HOST,
+    default_socket_path,
+    discovery_dir,
+    tcp_endpoint,
+)
 from inspect_ai._control.events import DEFAULT_PAGE_LIMIT, sample_events
 from inspect_ai._control.limits import (
     UnknownConcurrencyKeyError,
@@ -102,6 +109,7 @@ from inspect_ai._util.discovery import (
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.sockets import (
+    has_unix_sockets,
     lock_socket_file,
     peer_uid,
     prepare_socket_path,
@@ -109,6 +117,7 @@ from inspect_ai._util.sockets import (
 
 if TYPE_CHECKING:
     from fastapi.responses import JSONResponse
+    from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = getLogger(__name__)
 
@@ -506,6 +515,7 @@ class ControlServer:
         self._run_id = run_id
         self._started_at = time.time()
         self._socket_path: Path | None = None
+        self._tcp_endpoint: str | None = None
         self._discovery_path: Path | None = None
         self._sock: Any = None
         self._uvicorn_server: Any = None
@@ -517,8 +527,11 @@ class ControlServer:
         self._park_cond = anyio.Condition()
 
     @property
-    def socket_path(self) -> Path | None:
-        return self._socket_path
+    def socket_path(self) -> Path | str | None:
+        """The bound endpoint: the AF_UNIX socket path, or the loopback URL."""
+        return (
+            self._socket_path if self._socket_path is not None else self._tcp_endpoint
+        )
 
     @property
     def started_at(self) -> float:
@@ -1766,14 +1779,15 @@ class ControlServer:
         return app
 
     async def start(self) -> None:
-        """Bind the AF_UNIX socket, write the discovery file, start serving."""
+        """Bind the endpoint, write the discovery file, start serving.
+
+        The endpoint is an AF_UNIX socket, or where Python has no Unix sockets
+        (native Windows) a loopback TCP port that requires a per-run token.
+        """
         import uvicorn
 
         # Lock dir to 0700 + sweep stale entries.
         prepare_discovery_dir(discovery_dir())
-
-        socket_path = default_socket_path(os.getpid())
-        prepare_socket_path(socket_path)
 
         # Bind the listening socket ourselves and hand it to uvicorn
         # pre-bound (`serve(sockets=[...])`), rather than letting uvicorn
@@ -1791,22 +1805,39 @@ class ControlServer:
         #      discovery is published — no need to wait on uvicorn's
         #      `started` flag. (Mirrors the ACP server, which awaits
         #      `asyncio.start_unix_server` directly.)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.bind(str(socket_path))
-            sock.listen()
-        except BaseException:
-            sock.close()
-            raise
-        self._sock = sock
-        self._socket_path = socket_path
-        lock_socket_file(socket_path)
+        token: str | None = None
+        if has_unix_sockets():
+            socket_path = default_socket_path(os.getpid())
+            prepare_socket_path(socket_path)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(socket_path))
+                sock.listen()
+            except BaseException:
+                sock.close()
+                raise
+            self._sock = sock
+            self._socket_path = socket_path
+            lock_socket_file(socket_path)
+            address: dict[str, Any] = {"socket_path": str(socket_path)}
+        else:
+            sock = _bind_loopback()
+            port = sock.getsockname()[1]
+            token = secrets.token_urlsafe(32)
+            self._sock = sock
+            self._tcp_endpoint = tcp_endpoint(port)
+            address = {
+                "transport": "tcp",
+                "host": TCP_HOST,
+                "port": port,
+                "token": token,
+            }
 
         app = self._build_app()
         http_protocol = _peer_checked_http_protocol()
         _install_concurrency_warning_filter()
         config = uvicorn.Config(
-            app,
+            app if token is None else _BearerTokenMiddleware(app, token),
             log_config=None,
             log_level="warning",
             access_log=False,
@@ -1832,7 +1863,7 @@ class ControlServer:
             {
                 "pid": os.getpid(),
                 "run_id": self._run_id,
-                "socket_path": str(socket_path),
+                **address,
                 "started_at": self._started_at,
                 "api_version": CONTROL_API_VERSION,
             },
@@ -1906,6 +1937,64 @@ class ControlServer:
             # uvicorn created also copies that context.
             self._serve_task = None
             self._uvicorn_server = None
+
+
+def _bind_loopback() -> socket.socket:
+    """Bind and listen on a free loopback TCP port.
+
+    Used where Python has no Unix sockets. ``SO_EXCLUSIVEADDRUSE`` (Windows)
+    stops another local process from binding the same port and taking over
+    connections meant for this server.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((TCP_HOST, 0))
+        sock.listen()
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+class _BearerTokenMiddleware:
+    """Reject requests to a loopback TCP endpoint that lack the run's token.
+
+    An AF_UNIX socket is protected by its file permissions. A loopback port
+    has none: any local process can connect, including a browser running a
+    web page. The token is published only in the owner-only discovery file,
+    and a cross-site browser request cannot set an ``Authorization`` header
+    without a CORS preflight, which this server never approves.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self._app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not self._authorized(scope):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b'{"detail":"Missing or invalid control token."}',
+                }
+            )
+            return
+        await self._app(scope, receive, send)
+
+    def _authorized(self, scope: Scope) -> bool:
+        for name, value in scope.get("headers", []):
+            if name == b"authorization":
+                return hmac.compare_digest(value, self._expected)
+        return False
 
 
 @asynccontextmanager

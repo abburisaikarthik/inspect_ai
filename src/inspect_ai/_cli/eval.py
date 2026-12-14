@@ -17,6 +17,7 @@ from pydantic import (
 from typing_extensions import Unpack
 
 from inspect_ai import Epochs, eval, eval_retry
+from inspect_ai._control.discovery import is_tcp_endpoint
 from inspect_ai._eval.evalset import eval_set
 from inspect_ai._eval.handoff import (
     LaunchHandoff,
@@ -1179,6 +1180,20 @@ def _armed_ctl_pointer() -> Iterator[None]:
         yield
     finally:
         set_ctl_pointer_armed(False)
+
+
+def _launch_control_record(control_socket: str | None) -> dict[str, str] | None:
+    """The launch record's ``control`` block for a bound endpoint.
+
+    An AF_UNIX socket is reported as ``socket_path``. A loopback TCP endpoint
+    (platforms without Unix sockets) is reported as ``url``. Its token is not
+    printed: clients read it from the owner-only discovery file.
+    """
+    if control_socket is None:
+        return None
+    if is_tcp_endpoint(control_socket):
+        return {"url": control_socket}
+    return {"socket_path": control_socket}
 
 
 @contextlib.contextmanager
@@ -2482,11 +2497,7 @@ def _eval_exec_json(
                         "eval_set_id": handoff.eval_set_id,
                         "pid": handoff.pid,
                         "log_dir": handoff.log_dir,
-                        "control": (
-                            {"socket_path": handoff.control_socket}
-                            if handoff.control_socket is not None
-                            else None
-                        ),
+                        "control": _launch_control_record(handoff.control_socket),
                     }
                 ),
                 file=stdout,

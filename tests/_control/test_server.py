@@ -1695,6 +1695,59 @@ def test_control_server_disabled_binds_nothing(
     asyncio.run(run())
 
 
+def test_control_server_uses_loopback_tcp_without_unix_sockets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Without Unix sockets (native Windows) the server binds 127.0.0.1.
+
+    A loopback port has no file permissions, so every request must carry the
+    token from the owner-only discovery file. The ctl client reads it there.
+    """
+    from inspect_ai._cli.ctl._http import _get_response_with_retry_async
+    from inspect_ai._control import discovery
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai._control.server import control_server
+
+    def _stub_data_dir(subdir: str | None = None) -> Path:
+        path = (tmp_path / (subdir or "")).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    monkeypatch.setattr(discovery, "inspect_data_dir", _stub_data_dir)
+    monkeypatch.setattr(server_mod, "has_unix_sockets", lambda: False)
+
+    async def run() -> None:
+        async with control_server(run_id="run-tcp") as srv:
+            assert srv is not None
+            endpoint = str(srv.socket_path)
+            assert endpoint.startswith("http://127.0.0.1:")
+
+            [found] = list_discovered_servers()
+            assert str(found.socket_path) == endpoint
+            assert found.token
+
+            async with httpx.AsyncClient(
+                base_url=endpoint, transport=httpx.AsyncHTTPTransport()
+            ) as client:
+                assert (await client.get("/tasks")).status_code == 401
+                wrong = await client.get(
+                    "/tasks", headers={"Authorization": "Bearer wrong"}
+                )
+                assert wrong.status_code == 401
+
+            response = await _get_response_with_retry_async(
+                endpoint, "/tasks", what="tasks"
+            )
+            assert response.status_code == 200
+            assert response.json() == []
+
+        assert list_discovered_servers() == []
+        assert list(discovery.discovery_dir().glob("*.json")) == []
+
+    asyncio.run(run())
+
+
 def test_release_before_park_skips_it() -> None:
     """A release received while the eval is still running means "exit when done".
 

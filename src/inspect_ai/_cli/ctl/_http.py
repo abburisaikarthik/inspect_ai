@@ -10,12 +10,16 @@ import functools
 import random
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NamedTuple, NoReturn
 
 import anyio
 import httpx
 
-from inspect_ai._control.discovery import DiscoveredControlServer
+from inspect_ai._control.discovery import (
+    DiscoveredControlServer,
+    control_token,
+    is_tcp_endpoint,
+)
 
 # Explicit re-export: this module is `list_discovered_servers`'s one canonical
 # home inside the ctl package — every other module calls
@@ -29,6 +33,29 @@ from inspect_ai._util._async import configured_async_backend, tg_collect
 from ._failure import _T, _CtlFailure, _ErrorKind, _exception_name, _fail
 from ._group import _anomalies_pointer
 from ._render import _echo
+
+
+class _Connection(NamedTuple):
+    uds: str | None
+    base_url: str
+    headers: dict[str, str]
+
+
+def _connection(socket_path: str | Path) -> _Connection:
+    """How to reach a control endpoint: its AF_UNIX socket, or its loopback URL.
+
+    A loopback endpoint needs the token from its discovery file on every
+    request. An explicit transport (never ``None``) also keeps httpx from
+    routing loopback requests through ``HTTP_PROXY``.
+    """
+    if not is_tcp_endpoint(socket_path):
+        return _Connection(
+            uds=str(socket_path), base_url="http://localhost", headers={}
+        )
+    endpoint = str(socket_path)
+    token = control_token(endpoint)
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return _Connection(uds=None, base_url=endpoint, headers=headers)
 
 
 def _unreachable_failure(message: str, exc: "_ServerUnreachable") -> _CtlFailure:
@@ -301,7 +328,8 @@ async def _get_response_with_retry_async(
         # a private narrator: a single read's attempt numbers never repeat,
         # so its dedup can't fire — this is exactly per-attempt narration
         narrator = _BusyNarrator(what)
-    transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
+    connection = _connection(socket_path)
+    transport = httpx.AsyncHTTPTransport(uds=connection.uds)
     last_timeout: httpx.TimeoutException | None = None
     timeouts = 0
     rejections = 0
@@ -309,7 +337,8 @@ async def _get_response_with_retry_async(
         try:
             async with httpx.AsyncClient(
                 transport=transport,
-                base_url="http://localhost",
+                base_url=connection.base_url,
+                headers=connection.headers,
                 timeout=_REQUEST_TIMEOUT,
             ) as client:
                 response = await client.request(method, path, params=params or {})
@@ -562,10 +591,11 @@ def _request_json(
                 pid=pid,
             )
         elif mutate is not None:
-            transport = httpx.HTTPTransport(uds=str(socket_path))
+            connection = _connection(socket_path)
             with httpx.Client(
-                transport=transport,
-                base_url="http://localhost",
+                transport=httpx.HTTPTransport(uds=connection.uds),
+                base_url=connection.base_url,
+                headers=connection.headers,
                 timeout=httpx.Timeout(_MUTATION_TIMEOUT, connect=_CONNECT_TIMEOUT),
             ) as client:
                 # `json` only when there is a body, so query-only mutations

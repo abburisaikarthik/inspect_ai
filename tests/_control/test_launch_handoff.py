@@ -37,6 +37,7 @@ from inspect_ai import Task, task
 from inspect_ai._cli.detach import _child_args, _handoff_record, _wait_for_record
 from inspect_ai._cli.eval import (
     _json_prerequisite_errors_to_stderr,
+    _launch_control_record,
     eval_command,
     eval_retry_command,
     eval_set_command,
@@ -1014,6 +1015,17 @@ def test_detach_wait_for_record_reassembles_split_multibyte(tmp_path: Path) -> N
         cast("subprocess.Popen[bytes]", _ScriptedChild()), output_file
     )
     assert record is not None and record["log_dir"] == "/tmp/évals"
+
+
+def test_launch_control_record_names_the_endpoint_kind() -> None:
+    """A Unix socket stays `socket_path`; a loopback endpoint is a `url`."""
+    assert _launch_control_record(None) is None
+    assert _launch_control_record("/run/ctl/1.sock") == {
+        "socket_path": "/run/ctl/1.sock"
+    }
+    assert _launch_control_record("http://127.0.0.1:4321") == {
+        "url": "http://127.0.0.1:4321"
+    }
 
 
 def test_eval_detach_rejects_ctl_server_false(

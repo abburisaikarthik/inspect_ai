@@ -1569,6 +1569,30 @@ def test_resolve_target_server_none_running_exits(
     assert "No running inspect processes found" in capsys.readouterr().err
 
 
+def test_connection_targets_the_socket_or_the_tokened_loopback_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both client paths (reads and mutations) build requests from this."""
+    from inspect_ai._cli.ctl._http import _connection
+
+    tcp = DiscoveredControlServer(
+        pid=1, socket_path="http://127.0.0.1:4321", started_at=0.0, token="secret"
+    )
+    monkeypatch.setattr(
+        "inspect_ai._control.discovery.list_discovered_servers", lambda: [tcp]
+    )
+
+    unix = _connection(Path("/run/ctl/1.sock"))
+    assert unix.uds == str(Path("/run/ctl/1.sock"))
+    assert unix.base_url == "http://localhost"
+    assert unix.headers == {}
+
+    loopback = _connection("http://127.0.0.1:4321")
+    assert loopback.uds is None
+    assert loopback.base_url == "http://127.0.0.1:4321"
+    assert loopback.headers == {"Authorization": "Bearer secret"}
+
+
 # --- read timeout / retry behavior (issue #14) -----------------------------
 
 
